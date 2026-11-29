@@ -7,6 +7,10 @@ RUN apk add --no-cache \
       imagemagick-heic \
       imagemagick-webp \
       imagemagick-pdf \
+      imagemagick-svg \
+      librsvg \
+      potrace \
+      ttf-dejavu \
       poppler-utils \
       ghostscript \
       qpdf \
