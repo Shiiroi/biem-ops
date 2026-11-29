@@ -29,7 +29,8 @@ services:
       - convertx-ts
     environment:
       - JWT_SECRET=${JWT_SECRET}
-      - ALLOW_UNAUTHENTICATED=true
+      - ALLOW_UNAUTHENTICATED=false
+      - ACCOUNT_REGISTRATION=true
       - AUTO_DELETE_EVERY_N_HOURS=1
       - HTTP_ALLOWED=true
       - LANGUAGE=en
