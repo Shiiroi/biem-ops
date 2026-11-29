@@ -1,8 +1,8 @@
 services:
-  convertx-ts:
+  converter-ts:
     image: tailscale/tailscale:latest
-    container_name: convertx-ts
-    hostname: convertx
+    container_name: converter-ts
+    hostname: converter
     restart: unless-stopped
     environment:
       - TS_AUTHKEY=${TS_AUTHKEY}
@@ -20,13 +20,13 @@ services:
     mem_limit: 96m
     memswap_limit: 192m
 
-  convertx:
+  converter:
     build: .
-    container_name: convertx
+    container_name: converter
     restart: unless-stopped
-    network_mode: service:convertx-ts
+    network_mode: service:converter-ts
     depends_on:
-      - convertx-ts
+      - converter-ts
     environment:
       - MAX_FILE_MB=200
       - MAX_TOTAL_MB=2048

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-biem-convert: Ultra-slim, hardened file converter (Images, Audio, Video, PDF) for Tailscale Funnel.
+biem-converter: Ultra-slim, hardened file converter (Images + SVG, Audio, Video, PDF) for Tailscale Funnel.
 Zero LibreOffice/Calibre/XeTeX bloat. Streams uploads in 64 KB chunks, runs 1 conversion at a time,
 wipes inputs immediately after conversion, and auto-deletes outputs via 30s TTL reaper.
 """
@@ -18,7 +18,6 @@ import time
 import zipfile
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Any
 
 from aiohttp import web
 
@@ -49,7 +48,7 @@ IMAGE_EXTS = {
 AUDIO_EXTS = {"mp3", "wav", "m4a", "flac", "ogg", "opus", "aac", "wma"}
 VIDEO_EXTS = {"mp4", "mov", "webm", "mkv", "avi", "m4v"}
 
-IMAGE_TARGETS = {"png", "jpg", "webp", "avif", "gif", "bmp", "tiff", "ico", "pdf"}
+IMAGE_TARGETS = {"png", "jpg", "webp", "avif", "gif", "bmp", "tiff", "ico", "pdf", "svg"}
 AUDIO_TARGETS = {"mp3", "wav", "m4a", "flac", "ogg", "opus", "aac"}
 VIDEO_TARGETS = {"mp4", "webm", "gif", "mp3", "wav", "m4a"}
 PDF_TARGETS = {"png-zip", "jpg-zip", "compressed-pdf", "txt"}
@@ -230,7 +229,43 @@ async def convert_file(
         if src_ext in IMAGE_EXTS and target in IMAGE_TARGETS:
             out_name = f"{out_stem}.{target}"
             out_path = OUT_DIR / f"{token}_{out_name}"
-            cmd = ["magick", str(src_path), "-auto-orient"]
+
+            # 1) SVG -> Raster or PDF via ImageMagick's built-in RSVG delegate (transparent-safe, crisp 192 DPI)
+            if src_ext == "svg":
+                if target in {"jpg", "bmp"}:
+                    cmd = ["magick", "-density", "192", "-background", "white", str(src_path), "-flatten"]
+                else:
+                    cmd = ["magick", "-density", "192", "-background", "none", str(src_path)]
+                if target in {"jpg", "webp", "avif"}:
+                    cmd += ["-quality", str(max(10, min(quality, 100)))]
+                if target == "ico":
+                    cmd += ["-define", "icon:auto-resize=256,128,64,32,16"]
+                cmd.append(str(out_path))
+                code, _, err = await run_cmd(cmd)
+                if code != 0 or not out_path.exists():
+                    raise RuntimeError(err.strip()[-400:] or "SVG conversion failed")
+                return out_path, out_name
+            src_for_magick = src_path
+
+            # 2) Raster Image -> true Vector SVG via potrace
+            if target == "svg":
+                pbm_path = work_dir / "trace.pbm"
+                code, _, err = await run_cmd([
+                    "magick", str(src_for_magick), "-auto-orient",
+                    "-background", "white", "-alpha", "remove", "-alpha", "off",
+                    "-colorspace", "Gray", "-threshold", "55%", str(pbm_path),
+                ])
+                if code != 0 or not pbm_path.exists():
+                    raise RuntimeError(err.strip()[-400:] or "SVG pre-trace failed")
+                code, _, err = await run_cmd(["potrace", "-s", "--tight", "-o", str(out_path), str(pbm_path)])
+                if code != 0 or not out_path.exists():
+                    raise RuntimeError(err.strip()[-400:] or "potrace vectorization failed")
+                return out_path, out_name
+
+            # 3) Raster / Rendered SVG -> target image or PDF via ImageMagick
+            cmd = ["magick", str(src_for_magick), "-auto-orient"]
+            if target in {"jpg", "bmp"}:
+                cmd += ["-background", "white", "-alpha", "remove", "-alpha", "off"]
             if target in {"jpg", "webp", "avif"}:
                 cmd += ["-quality", str(max(10, min(quality, 100)))]
             if target == "ico":
@@ -247,7 +282,7 @@ async def convert_file(
             cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src_path), "-vn"]
             if target == "mp3":
                 cmd += ["-c:a", "libmp3lame", "-q:a", "2"]
-            elif target == "m4a" or target == "aac":
+            elif target in {"m4a", "aac"}:
                 cmd += ["-c:a", "aac", "-b:a", "192k"]
             elif target == "opus":
                 cmd += ["-c:a", "libopus", "-b:a", "128k"]
@@ -343,7 +378,7 @@ async def api_health(_request: web.Request) -> web.Response:
     return web.json_response(
         {
             "ok": True,
-            "service": "biem-convert-slim",
+            "service": "biem-converter",
             "max_file_mb": MAX_FILE_MB,
             "output_ttl_minutes": OUTPUT_TTL_MINUTES,
             "active_outputs": cnt,
@@ -478,7 +513,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>biem convert — Fast Slim Converter</title>
+<title>biem converter — Fast Slim Converter</title>
 <style>
   :root { --bg:#0b0f17; --card:#131926; --border:#232d42; --text:#f1f5f9; --muted:#94a3b8; --accent:#8b5cf6; --green:#22c55e; }
   * { box-sizing:border-box; }
@@ -499,6 +534,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn:disabled { opacity:0.5; cursor:not-allowed; }
   .btn-green { background:var(--green); color:#052e16; display:block; text-align:center; text-decoration:none; }
   .muted { color:var(--muted); font-size:13px; }
+  .note { color:#cbd5e1; font-size:12px; margin-top:8px; }
   .err { color:#fca5a5; background:#3b1219; border:1px solid #7f1d1d; padding:10px 12px; border-radius:9px; margin-top:12px; font-size:13px; display:none; }
   .prog { display:none; margin-top:12px; background:#0d1320; border:1px solid var(--border); height:10px; border-radius:8px; overflow:hidden; }
   .prog-bar { height:100%; width:0%; background:var(--green); transition:width 0.1s; }
@@ -508,18 +544,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <body>
 <div class="wrap">
   <div class="hdr">
-    <h1>biem convert</h1>
-    <span class="pill">Images • Audio • Video • PDF</span>
+    <h1>biem converter</h1>
+    <span class="pill">Images &amp; SVG • Audio • Video • PDF</span>
   </div>
   <div class="card">
     <div class="dz" id="dz" onclick="document.getElementById('fi').click()">
-      <div id="dzText"><strong>Drop a file or click to pick</strong><div class="muted" style="margin-top:4px;">HEIC/PNG/JPG/WebP/AVIF • MP3/WAV/M4A/FLAC • MP4/MOV/GIF • PDF (max 200 MB)</div></div>
+      <div id="dzText"><strong>Drop a file or click to pick</strong><div class="muted" style="margin-top:4px;">HEIC/PNG/JPG/WebP/AVIF/SVG • MP3/WAV/M4A/FLAC • MP4/MOV/GIF • PDF (max 200 MB)</div></div>
       <input type="file" id="fi" class="hidden" />
     </div>
 
     <div id="opts" class="hidden">
       <label>Convert To</label>
       <div class="targets" id="targets"></div>
+      <div class="note hidden" id="svgNote">Note: Image → SVG uses vector tracing (best for logos, icons, and line art; monochrome trace).</div>
       <div id="qWrap" class="hidden" style="margin-top:12px;">
         <label>Image Quality: <span id="qVal">85</span>%</label>
         <input type="range" id="quality" min="20" max="100" value="85" oninput="document.getElementById('qVal').textContent=this.value" />
@@ -546,7 +583,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 const MAP = {
-  image: ["png","jpg","webp","avif","gif","ico","pdf"],
+  image: ["png","jpg","webp","avif","gif","ico","svg","pdf"],
   audio: ["mp3","wav","m4a","flac","ogg","opus","aac"],
   video: ["mp4","webm","gif","mp3","wav","m4a"],
   pdf:   ["compressed-pdf","png-zip","jpg-zip","txt"]
@@ -588,6 +625,7 @@ function pick(f) {
   document.getElementById("opts").classList.remove("hidden");
   document.getElementById("qWrap").classList.toggle("hidden", kind !== "image");
   tEl.innerHTML = list.map((t, i) => `<button type="button" class="chip ${i===0?'active':''}" onclick="setTarget('${t}',this)">${t.toUpperCase()}</button>`).join("");
+  document.getElementById("svgNote").classList.toggle("hidden", target !== "svg");
   document.getElementById("goBtn").disabled = false;
 }
 
@@ -595,6 +633,7 @@ window.setTarget = (t, el) => {
   target = t;
   document.querySelectorAll(".chip").forEach(c => c.classList.remove("active"));
   el.classList.add("active");
+  document.getElementById("svgNote").classList.toggle("hidden", target !== "svg");
 };
 
 window.doConvert = () => {
