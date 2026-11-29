@@ -21,19 +21,19 @@ services:
     memswap_limit: 192m
 
   convertx:
-    image: ghcr.io/c4illin/convertx:latest
+    build: .
     container_name: convertx
     restart: unless-stopped
     network_mode: service:convertx-ts
     depends_on:
       - convertx-ts
     environment:
-      - JWT_SECRET=${JWT_SECRET}
-      - ALLOW_UNAUTHENTICATED=true
-      - AUTO_DELETE_EVERY_N_HOURS=1
-      - HTTP_ALLOWED=true
-      - LANGUAGE=en
+      - MAX_FILE_MB=200
+      - MAX_TOTAL_MB=2048
+      - MIN_FREE_DISK_GB=6
+      - OUTPUT_TTL_MINUTES=30
+      - CONVERT_PASSWORD=${CONVERT_PASSWORD:-}
     volumes:
-      - ./data:/app/data
-    mem_limit: 512m
-    memswap_limit: 1536m
+      - ./data:/data
+    mem_limit: 256m
+    memswap_limit: 768m
