@@ -1,0 +1,134 @@
+#!/home/ubuntu/biem-bot/venv/bin/python
+"""
+biem-cli: Local CLI companion for biem-bot (works immediately with your Discord webhook,
+even before adding a Discord Bot Token for interactive /slash commands).
+"""
+
+import argparse
+import asyncio
+import hashlib
+import os
+import sys
+import time
+from pathlib import Path
+
+# Load ~/.config/biem-bot/.env into os.environ before importing bot
+ENV_FILE = Path.home() / ".config" / "biem-bot" / ".env"
+if ENV_FILE.exists():
+    for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+sys.path.insert(0, "/home/ubuntu/biem-bot")
+import bot  # noqa: E402
+
+
+async def run() -> int:
+    bot.init_db()
+    parser = argparse.ArgumentParser(prog="biem-cli", description="Control biem-bot from SSH")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Show biem status (and optionally post to Discord)")
+    p_st.add_argument("--discord", action="store_true", help="Post status to Discord webhook")
+
+    p_dl = sub.add_parser("dl", help="Download media via yt-dlp & generate expiring Tailscale link")
+    p_dl.add_argument("url")
+    p_dl.add_argument("--mp3", action="store_true", help="Extract MP3 audio only")
+    p_dl.add_argument("--ttl", type=int, default=bot.DOWNLOAD_TTL_MINUTES, help="TTL in minutes (5-120)")
+    p_dl.add_argument("--no-discord", action="store_true", help="Do not post link to Discord webhook")
+
+    p_w = sub.add_parser("watch", help="Add a webpage watcher")
+    p_w.add_argument("name")
+    p_w.add_argument("url")
+    p_w.add_argument("--keyword", default="")
+
+    sub.add_parser("watches", help="List active watchers")
+
+    p_uw = sub.add_parser("unwatch", help="Remove a watcher by ID")
+    p_uw.add_argument("id", type=int)
+
+    sub.add_parser("downloads", help="List active temporary downloads")
+    sub.add_parser("purge", help="Immediately delete all temporary downloads")
+
+    args = parser.parse_args()
+
+    if args.cmd == "status":
+        st = await bot.get_system_status()
+        jobs_txt = ", ".join(f"{k}={v}" for k, v in st["jobs"].items()) or "none"
+        msg = (
+            f"🖥️ **biem Status**\n"
+            f"• RAM: `{st['ram_used']}` / `{st['ram_total']}` (`{st['ram_avail']}` avail) | Swap: `{st['swap_used']}` / `{st['swap_total']}`\n"
+            f"• Disk: `{st['disk_free']}` free (`{st['disk_pct']}` used) | Up: `{st['uptime']}` | Load: `{st['load']}`\n"
+            f"• Jobs: `{jobs_txt}`\n"
+            f"• Temp downloads: `{st['downloads_count']}` (`{st['downloads_size']}`) | Watchers: `{st['watchers_count']}`"
+        )
+        print(msg)
+        if args.discord:
+            await bot.send_webhook(msg)
+        return 0
+
+    if args.cmd == "dl":
+        res = await bot.download_media(args.url, audio_only=args.mp3, ttl_minutes=args.ttl)
+        msg = (
+            f"✅ **Download Ready (Tailscale-only, auto-deletes <t:{res['expires_at']}:R>):**\n"
+            f"• File: `{res['filename']}` ({bot.fmt_bytes(res['size_bytes'])})\n"
+            f"• Link: {res['url']}"
+        )
+        print(msg)
+        if not args.no_discord:
+            await bot.send_webhook(msg)
+        return 0
+
+    if args.cmd == "watch":
+        clean_url = await bot.validate_public_url(args.url)
+        text = await bot.fetch_page_text(clean_url)
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        matched = (1 if args.keyword.lower() in text.lower() else 0) if args.keyword else -1
+        with bot.get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO watchers (name, url, keyword, last_hash, last_matched, last_checked) VALUES (?, ?, ?, ?, ?, ?)",
+                (args.name[:50], clean_url, args.keyword[:100], digest, matched, time.time()),
+            )
+            wid = cur.lastrowid
+        print(f"Added watcher #{wid}: {args.name} -> {clean_url} (hash={digest}, matched={matched})")
+        return 0
+
+    if args.cmd == "watches":
+        with bot.get_db() as conn:
+            rows = conn.execute("SELECT * FROM watchers ORDER BY id ASC").fetchall()
+        if not rows:
+            print("No active watchers.")
+        for r in rows:
+            print(f"#{r['id']} {r['name']} | {r['url']} | kw={r['keyword']!r} | hash={r['last_hash']} | err={r['last_error']!r}")
+        return 0
+
+    if args.cmd == "unwatch":
+        with bot.get_db() as conn:
+            cur = conn.execute("DELETE FROM watchers WHERE id = ?", (args.id,))
+        print(f"Removed watcher #{args.id}" if cur.rowcount else f"Watcher #{args.id} not found")
+        return 0
+
+    if args.cmd == "downloads":
+        bot.cleanup_downloads()
+        with bot.get_db() as conn:
+            rows = conn.execute("SELECT filename, size_bytes, expires_at, download_count FROM downloads ORDER BY expires_at ASC").fetchall()
+        if not rows:
+            print("No temporary downloads.")
+        for r in rows:
+            mins_left = max(0, int((r["expires_at"] - time.time()) / 60))
+            print(f"{r['filename']} ({bot.fmt_bytes(r['size_bytes'])}) | {mins_left}m left | hits={r['download_count']}")
+        return 0
+
+    if args.cmd == "purge":
+        removed, freed = bot.cleanup_downloads(force_all=True)
+        print(f"Purged {removed} file(s), freed {bot.fmt_bytes(freed)}")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(run()))

@@ -1,0 +1,14 @@
+{
+  "para": {
+    "label": "OCI para-retry watcher",
+    "service": "para-retry.service",
+    "log": "/home/ubuntu/retry_para.log",
+    "active_expected": true
+  },
+  "comelec": {
+    "label": "COMELEC sync (completed)",
+    "service": "comelec-sync.service",
+    "log": "/home/ubuntu/comelec_scrape.log",
+    "active_expected": false
+  }
+}

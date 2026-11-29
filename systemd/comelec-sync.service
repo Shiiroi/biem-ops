@@ -1,0 +1,20 @@
+[Unit]
+Description=COMELEC 2022 Full Scrape, Map, Validate, and Supabase Sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+EnvironmentFile=/home/ubuntu/.comelec.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/ubuntu/mapa/frontend/scripts/py/.venv/bin/python -u /home/ubuntu/comelec_sync.py
+StandardOutput=append:/home/ubuntu/comelec_scrape.log
+StandardError=append:/home/ubuntu/comelec_scrape.log
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

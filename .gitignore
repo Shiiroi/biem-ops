@@ -1,0 +1,16 @@
+# Secrets & credentials
+.env
+**/.env
+*.pem
+*.key
+cookies.txt
+
+# Runtime state, databases, logs, caches
+**/ts-state/
+**/data/
+**/downloads/
+**/venv/
+__pycache__/
+*.db
+*.db-*
+*.log

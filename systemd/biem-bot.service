@@ -1,0 +1,19 @@
+[Unit]
+Description=biem Personal Bot, Ephemeral Tailscale File Server & Watcher
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/biem-bot
+EnvironmentFile=/home/ubuntu/.config/biem-bot/.env
+ExecStart=/home/ubuntu/biem-bot/venv/bin/python /home/ubuntu/biem-bot/bot.py
+Restart=always
+RestartSec=10
+Nice=10
+MemoryHigh=180M
+MemoryMax=250M
+
+[Install]
+WantedBy=multi-user.target

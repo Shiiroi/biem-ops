@@ -1,0 +1,18 @@
+[Unit]
+Description=OCI A1.Flex (para) Auto-Retry Watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+EnvironmentFile=/home/ubuntu/.oci/retry.env
+ExecStart=/home/ubuntu/oci-venv/bin/python /home/ubuntu/retry_para.py
+StandardOutput=append:/home/ubuntu/retry_para.log
+StandardError=append:/home/ubuntu/retry_para.log
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
