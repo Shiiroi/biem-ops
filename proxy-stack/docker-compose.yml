@@ -1,0 +1,63 @@
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: proxy-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - DOMAIN_SUFFIX=${DOMAIN_SUFFIX}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-data:/data
+      - ./caddy-config:/config
+    networks:
+      - proxy_net
+    mem_limit: 64m
+    memswap_limit: 128m
+
+  converter:
+    image: converter-converter:latest
+    build: ../sidecars/converter
+    container_name: proxy-converter
+    restart: unless-stopped
+    environment:
+      - HTTP_BIND=0.0.0.0
+      - HTTP_PORT=3000
+      - MAX_FILE_MB=200
+      - MAX_TOTAL_MB=2048
+      - MIN_FREE_DISK_GB=6
+      - OUTPUT_TTL_MINUTES=30
+      - CONVERT_PASSWORD=${CONVERT_PASSWORD:-}
+    volumes:
+      - ../sidecars/converter/data:/data
+    networks:
+      - proxy_net
+    mem_limit: 256m
+    memswap_limit: 768m
+
+  drop:
+    image: drop-drop:latest
+    build: ../sidecars/drop
+    container_name: proxy-drop
+    restart: unless-stopped
+    environment:
+      - HTTP_BIND=0.0.0.0
+      - HTTP_PORT=8080
+      - MAX_FILE_MB=1024
+      - MAX_TOTAL_MB=4096
+      - MIN_FREE_DISK_GB=6
+      - DEFAULT_TTL_MINUTES=60
+      - MAX_TTL_MINUTES=1440
+    volumes:
+      - ../sidecars/drop/data:/data
+    networks:
+      - proxy_net
+    mem_limit: 128m
+    memswap_limit: 256m
+
+networks:
+  proxy_net:
+    driver: bridge

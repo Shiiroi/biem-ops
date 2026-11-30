@@ -14,3 +14,7 @@ __pycache__/
 *.db
 *.db-*
 *.log
+
+# Caddy TLS/config state
+**/caddy-data/
+**/caddy-config/

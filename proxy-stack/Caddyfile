@@ -1,0 +1,7 @@
+drop.{$DOMAIN_SUFFIX} {
+	reverse_proxy drop:8080
+}
+
+converter.{$DOMAIN_SUFFIX} {
+	reverse_proxy converter:3000
+}
