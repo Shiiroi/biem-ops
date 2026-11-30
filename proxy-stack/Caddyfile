@@ -32,6 +32,11 @@ converter.{$DOMAIN_SUFFIX} {
 	reverse_proxy converter:3000
 }
 
+dl.{$DOMAIN_SUFFIX} {
+	import security
+	reverse_proxy dl:8085
+}
+
 tools.{$DOMAIN_SUFFIX} {
 	import security
 	reverse_proxy it-tools:80

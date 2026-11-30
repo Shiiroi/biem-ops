@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -52,6 +53,8 @@ HTTP_PORT = int(os.environ.get("HTTP_PORT", "8787"))
 DOWNLOAD_BASE_URL = os.environ.get(
     "DOWNLOAD_BASE_URL", "https://biem.dragonfish-zebra.ts.net:8443"
 ).rstrip("/")
+BIEM_DL_URL = os.environ.get("BIEM_DL_URL", "").strip().rstrip("/")
+BIEM_DL_PASSWORD = os.environ.get("BIEM_DL_PASSWORD", "").strip()
 
 DOWNLOAD_TTL_MINUTES = int(os.environ.get("DOWNLOAD_TTL_MINUTES", "30"))
 MAX_DOWNLOAD_MB = int(os.environ.get("MAX_DOWNLOAD_MB", "500"))
@@ -410,6 +413,31 @@ async def download_media(
     clean_url = await validate_public_url(url)
     ttl = max(5, min(ttl_minutes or DOWNLOAD_TTL_MINUTES, 120))
 
+    if BIEM_DL_URL:
+        payload = {
+            "url": clean_url,
+            "format": "mp3" if audio_only else "mp4_1080",
+            "ttl_minutes": ttl,
+            "delete_after_download": False,
+        }
+        headers = {"X-Passcode": BIEM_DL_PASSWORD} if BIEM_DL_PASSWORD else {}
+        timeout = aiohttp.ClientTimeout(total=YTDLP_TIMEOUT_SECONDS + 30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f"{BIEM_DL_URL}/api/download", json=payload, headers=headers) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status >= 400:
+                    raise RuntimeError(data.get("error") or f"biem-dl HTTP {resp.status}")
+                return {
+                    "remote": True,
+                    "token": data["token"],
+                    "filepath": "",
+                    "filename": data["filename"],
+                    "size_bytes": int(data["size_bytes"]),
+                    "expires_at": int(data["expires_at"]),
+                    "ttl_minutes": int(data["ttl_minutes"]),
+                    "url": data["download_url"],
+                }
+
     # Reap expired files first so storage check reflects reality
     cleanup_downloads()
 
@@ -426,6 +454,9 @@ async def download_media(
         out_tpl = str(DOWNLOAD_DIR / f"{prefix}%(title).60B.%(ext)s")
 
         cookies_file = CONFIG_DIR / "cookies.txt"
+        shared_cookies = Path("/home/ubuntu/biem-ops/sidecars/dl/data/cookies.txt")
+        if not cookies_file.exists() and shared_cookies.exists():
+            cookies_file = shared_cookies
         args = [
             YTDLP_BIN,
             *(["--cookies", str(cookies_file)] if cookies_file.exists() else []),
@@ -844,15 +875,25 @@ def build_discord_bot() -> BiemBot:
         try:
             res = await download_media(url, audio_only=(format == "mp3"), ttl_minutes=ttl_minutes)
             if res["size_bytes"] <= DISCORD_DIRECT_UPLOAD_MAX:
-                file_obj = discord.File(res["filepath"], filename=res["filename"])
+                if res.get("remote") and BIEM_DL_URL:
+                    headers = {"X-Passcode": BIEM_DL_PASSWORD} if BIEM_DL_PASSWORD else {}
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+                        async with session.get(f"{BIEM_DL_URL}/f/{res['token']}") as fresp:
+                            if fresp.status >= 400:
+                                raise RuntimeError(f"Failed fetching file from biem-dl (HTTP {fresp.status})")
+                            raw = await fresp.read()
+                        await session.post(f"{BIEM_DL_URL}/api/delete/{res['token']}", headers=headers)
+                    file_obj = discord.File(io.BytesIO(raw), filename=res["filename"])
+                else:
+                    file_obj = discord.File(res["filepath"], filename=res["filename"])
+                    remove_download_token(res["token"])
                 await interaction.followup.send(
                     content=f"✅ `{res['filename']}` ({fmt_bytes(res['size_bytes'])}) — uploaded directly & wiped from `biem`.",
                     file=file_obj,
                 )
-                remove_download_token(res["token"])
             else:
                 await interaction.followup.send(
-                    f"✅ **Ready (Tailscale-only link):**\n"
+                    f"✅ **Ready:**\n"
                     f"• File: `{res['filename']}` ({fmt_bytes(res['size_bytes'])})\n"
                     f"• Link: {res['url']}\n"
                     f"• Auto-deletes: <t:{res['expires_at']}:R> (`{res['ttl_minutes']}m`)"
@@ -864,27 +905,46 @@ def build_discord_bot() -> BiemBot:
     async def cmd_downloads(interaction: discord.Interaction) -> None:
         if not await require_auth(interaction):
             return
+        lines = []
+        if BIEM_DL_URL:
+            headers = {"X-Passcode": BIEM_DL_PASSWORD} if BIEM_DL_PASSWORD else {}
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get(f"{BIEM_DL_URL}/api/files", headers=headers) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for f in data.get("files", []):
+                            lines.append(
+                                f"• `{f['filename']}` ({fmt_bytes(f['size_bytes'])}) — expires <t:{int(f['expires_at'])}:R> (hits: {f['download_count']})"
+                            )
         cleanup_downloads()
         with get_db() as conn:
             rows = conn.execute(
                 "SELECT filename, size_bytes, expires_at, download_count FROM downloads ORDER BY expires_at ASC"
             ).fetchall()
-        if not rows:
+        for r in rows:
+            lines.append(
+                f"• `{r['filename']}` ({fmt_bytes(r['size_bytes'])}) — expires <t:{int(r['expires_at'])}:R> (hits: {r['download_count']})"
+            )
+        if not lines:
             await interaction.response.send_message(
                 "🧹 No temporary downloads stored on `biem` (0 B used)."
             )
             return
-        lines = [
-            f"• `{r['filename']}` ({fmt_bytes(r['size_bytes'])}) — expires <t:{int(r['expires_at'])}:R> (hits: {r['download_count']})"
-            for r in rows
-        ]
-        await interaction.response.send_message("\n".join(lines))
+        await interaction.response.send_message("\n".join(lines[:20]))
 
     @bot.tree.command(name="purge", description="Immediately delete all temporary downloads on biem")
     async def cmd_purge(interaction: discord.Interaction) -> None:
         if not await require_auth(interaction):
             return
         removed, freed = cleanup_downloads(force_all=True)
+        if BIEM_DL_URL:
+            headers = {"X-Passcode": BIEM_DL_PASSWORD} if BIEM_DL_PASSWORD else {}
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.post(f"{BIEM_DL_URL}/api/purge", headers=headers) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        removed += int(data.get("removed", 0))
+                        freed += int(data.get("freed_bytes", 0))
         await interaction.response.send_message(
             f"🧹 Purged **{removed}** temporary file(s), freed **{fmt_bytes(freed)}**."
         )
