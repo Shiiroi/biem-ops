@@ -28,3 +28,13 @@ tools.{$DOMAIN_SUFFIX} {
 	import security
 	reverse_proxy it-tools:80
 }
+
+draw.{$DOMAIN_SUFFIX} {
+	import security
+	reverse_proxy excalidraw:80
+}
+
+ntfy.{$DOMAIN_SUFFIX} {
+	import security
+	reverse_proxy ntfy:80
+}
