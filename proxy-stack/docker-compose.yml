@@ -111,12 +111,13 @@ services:
   hbbs:
     image: rustdesk/rustdesk-server:latest
     container_name: proxy-rustdesk-hbbs
+    profiles: ["rustdesk"]
     command: hbbs -k _
     restart: unless-stopped
     ports:
-      - "21115:21115/tcp"
-      - "21116:21116/tcp"
-      - "21116:21116/udp"
+      - "${TAILSCALE_IP:-100.107.20.67}:21115:21115/tcp"
+      - "${TAILSCALE_IP:-100.107.20.67}:21116:21116/tcp"
+      - "${TAILSCALE_IP:-100.107.20.67}:21116:21116/udp"
     environment:
       - ALWAYS_USE_RELAY=${ALWAYS_USE_RELAY:-N}
       - ENCRYPTED_ONLY=1
@@ -132,10 +133,11 @@ services:
   hbbr:
     image: rustdesk/rustdesk-server:latest
     container_name: proxy-rustdesk-hbbr
+    profiles: ["rustdesk"]
     command: hbbr -k _
     restart: unless-stopped
     ports:
-      - "21117:21117/tcp"
+      - "${TAILSCALE_IP:-100.107.20.67}:21117:21117/tcp"
     environment:
       - ENCRYPTED_ONLY=1
     volumes:
