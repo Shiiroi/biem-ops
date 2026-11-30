@@ -14,6 +14,14 @@
 	}
 }
 
+# Uncomment below and add `import tailnet_only` inside any site block to restrict it to Tailscale IPs.
+# Note: Also set Tailscale Split DNS for that subdomain -> 100.107.20.67 (biem's Tailscale IP),
+# or route via biem as Exit Node, so traffic arrives with a 100.64.0.0/10 source IP instead of your ISP IP.
+# (tailnet_only) {
+# 	@not_tailnet not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
+# 	respond @not_tailnet 403
+# }
+
 drop.{$DOMAIN_SUFFIX} {
 	import security
 	reverse_proxy drop:8080
