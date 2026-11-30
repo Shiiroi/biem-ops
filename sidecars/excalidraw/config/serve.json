@@ -7,6 +7,9 @@
   "Web": {
     "${TS_CERT_DOMAIN}:443": {
       "Handlers": {
+        "/socket.io/": {
+          "Proxy": "http://127.0.0.1:8082"
+        },
         "/": {
           "Proxy": "http://127.0.0.1:80"
         }

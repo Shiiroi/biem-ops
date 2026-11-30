@@ -21,7 +21,7 @@ services:
     memswap_limit: 192m
 
   it-tools:
-    image: ghcr.io/corentinth/it-tools:latest
+    build: .
     container_name: it-tools
     restart: unless-stopped
     network_mode: service:it-tools-ts

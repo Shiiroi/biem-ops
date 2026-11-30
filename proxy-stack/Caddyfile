@@ -39,10 +39,16 @@ tools.{$DOMAIN_SUFFIX} {
 
 draw.{$DOMAIN_SUFFIX} {
 	import security
-	reverse_proxy excalidraw:80
+	handle /socket.io/* {
+		reverse_proxy excalidraw-room:80
+	}
+	handle {
+		reverse_proxy excalidraw:80
+	}
 }
 
-ntfy.{$DOMAIN_SUFFIX} {
-	import security
-	reverse_proxy ntfy:80
-}
+# ntfy is currently shut down (start via: docker compose --profile ntfy up -d)
+# ntfy.{$DOMAIN_SUFFIX} {
+# 	import security
+# 	reverse_proxy ntfy:80
+# }

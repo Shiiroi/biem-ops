@@ -20,8 +20,23 @@ services:
     mem_limit: 96m
     memswap_limit: 192m
 
+  excalidraw-room:
+    image: excalidraw/excalidraw-room:latest
+    container_name: excalidraw-room
+    restart: unless-stopped
+    network_mode: service:excalidraw-ts
+    depends_on:
+      - excalidraw-ts
+    environment:
+      - PORT=8082
+    mem_limit: 64m
+    memswap_limit: 128m
+
   excalidraw:
-    image: excalidraw/excalidraw:latest
+    build:
+      context: .
+      args:
+        WS_SERVER_URL: ${WS_SERVER_URL:-https://oss-collab.excalidraw.com}
     container_name: excalidraw
     restart: unless-stopped
     network_mode: service:excalidraw-ts
