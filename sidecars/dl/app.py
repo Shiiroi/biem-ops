@@ -367,6 +367,8 @@ async def api_download_create(request: web.Request) -> web.Response:
             out_tpl = str(job_dir / "%(title).60B.%(ext)s")
             args = [
                 "yt-dlp",
+                "--js-runtimes",
+                "node",
                 "--no-playlist",
                 "--no-warnings",
                 "--restrict-filenames",
@@ -384,9 +386,9 @@ async def api_download_create(request: web.Request) -> web.Response:
             elif fmt == "m4a":
                 args += ["-x", "--audio-format", "m4a", "--audio-quality", "0"]
             elif fmt == "mp4_720":
-                args += ["-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b", "--merge-output-format", "mp4"]
+                args += ["-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b", "--merge-output-format", "mp4"]
             else:
-                args += ["-f", "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4]/b", "--merge-output-format", "mp4"]
+                args += ["-f", "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b", "--merge-output-format", "mp4"]
 
             args.append(clean_url)
 
