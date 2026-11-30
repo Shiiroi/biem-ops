@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
 biem-drop: Ultra-lightweight, hardened ephemeral file sharer (up to 1 GB streaming).
-Features: direct link, short hash key, inline SVG QR code, optional download password,
-early-delete manage key (+ browser localStorage convenience), strict TTL auto-reaper & disk caps.
+Features:
+  - Optional browser-side E2EE (WebCrypto AES-256-GCM, key stays in URL #fragment)
+  - Optional UPLOAD_PASSWORD gate (protects public portfolio domain from random uploaders)
+  - Direct link, 8-char hash code, customizable QR code (colors + center logo + PNG download)
+  - Optional download password + early-delete manage key (+ browser localStorage)
+  - Strict 30s TTL auto-reaper, 4 GB total quota, 6 GB free disk floor, rate limits, CSP sandbox
 """
 
 from __future__ import annotations
@@ -39,8 +43,9 @@ MAX_TOTAL_MB = int(os.environ.get("MAX_TOTAL_MB", "4096"))  # 4 GB total quota
 MIN_FREE_DISK_GB = float(os.environ.get("MIN_FREE_DISK_GB", "6"))
 MAX_TTL_MINUTES = int(os.environ.get("MAX_TTL_MINUTES", "1440"))  # 24h
 DEFAULT_TTL_MINUTES = int(os.environ.get("DEFAULT_TTL_MINUTES", "60"))
+UPLOAD_PASSWORD = os.environ.get("UPLOAD_PASSWORD", "").strip()
 
-CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # unambiguous (no 0/O/1/I)
+CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 CODE_RE = re.compile(r"^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$")
 
 UPLOAD_HITS: dict[str, deque[float]] = defaultdict(deque)
@@ -133,11 +138,16 @@ def init_db() -> None:
                 del_key_hash TEXT NOT NULL,
                 max_downloads INTEGER NOT NULL DEFAULT 0,
                 download_count INTEGER NOT NULL DEFAULT 0,
+                is_e2ee INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 expires_at REAL NOT NULL
             )
             """
         )
+        # Safe migration for existing DBs created before is_e2ee existed
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(drops)").fetchall()}
+        if "is_e2ee" not in cols:
+            conn.execute("ALTER TABLE drops ADD COLUMN is_e2ee INTEGER NOT NULL DEFAULT 0")
 
 
 def safe_unlink(path: Path) -> None:
@@ -182,7 +192,6 @@ def reap_expired() -> tuple[int, int]:
             else:
                 kept_paths.add(str(p.resolve()))
 
-    # Sweep orphaned .tmp or untracked files older than 15 minutes
     for entry in FILES_DIR.iterdir():
         if not entry.is_file():
             continue
@@ -200,7 +209,7 @@ def reap_expired() -> tuple[int, int]:
     return removed, freed
 
 
-async def reaper_task(app: web.Application) -> None:
+async def reaper_task(_app: web.Application) -> None:
     reap_expired()
     try:
         while True:
@@ -226,6 +235,8 @@ async def api_health(_request: web.Request) -> web.Response:
             "used_mb": round(used / (1024 * 1024), 2),
             "max_total_mb": MAX_TOTAL_MB,
             "max_file_mb": MAX_FILE_MB,
+            "upload_passcode_required": bool(UPLOAD_PASSWORD),
+            "e2ee_supported": True,
             "disk_free_gb": round(disk.free / (1024 ** 3), 2),
         }
     )
@@ -254,7 +265,10 @@ async def api_upload(request: web.Request) -> web.Response:
     ttl_minutes = DEFAULT_TTL_MINUTES
     dl_password = ""
     del_password = ""
+    upload_password = ""
     max_downloads = 0
+    is_e2ee = 0
+    display_filename = ""
 
     tmp_name = f".tmp_{secrets.token_urlsafe(16)}"
     tmp_path = FILES_DIR / tmp_name
@@ -272,6 +286,8 @@ async def api_upload(request: web.Request) -> web.Response:
                 raw = (await part.text()).strip()
                 if raw.isdigit():
                     ttl_minutes = max(5, min(int(raw), MAX_TTL_MINUTES))
+            elif name == "upload_password":
+                upload_password = (await part.text()).strip()[:128]
             elif name == "download_password":
                 dl_password = (await part.text()).strip()[:128]
             elif name == "delete_password":
@@ -280,8 +296,16 @@ async def api_upload(request: web.Request) -> web.Response:
                 raw = (await part.text()).strip()
                 if raw.isdigit():
                     max_downloads = max(0, min(int(raw), 1000))
+            elif name == "is_e2ee":
+                is_e2ee = 1 if (await part.text()).strip() in ("1", "true", "yes") else 0
+            elif name == "orig_filename":
+                display_filename = sanitize_filename((await part.text()).strip())
             elif name == "file":
-                orig_filename = sanitize_filename(part.filename or "file.bin")
+                if UPLOAD_PASSWORD and not hmac.compare_digest(upload_password, UPLOAD_PASSWORD):
+                    if not check_rate_limit(AUTH_FAILS, ip, limit=20, window_sec=900):
+                        return web.json_response({"error": "Too many failed attempts."}, status=429)
+                    return web.json_response({"error": "Invalid upload passcode."}, status=401)
+                orig_filename = display_filename or sanitize_filename(part.filename or "file.bin")
                 with open(tmp_path, "wb") as out:
                     while True:
                         chunk = await part.read_chunk(65536)
@@ -295,6 +319,10 @@ async def api_upload(request: web.Request) -> web.Response:
                         if current_used + bytes_written > max_total_bytes:
                             raise web.HTTPInsufficientStorage(text="Total storage quota exceeded.")
                         out.write(chunk)
+
+        if UPLOAD_PASSWORD and not hmac.compare_digest(upload_password, UPLOAD_PASSWORD):
+            safe_unlink(tmp_path)
+            return web.json_response({"error": "Invalid upload passcode."}, status=401)
 
         if not orig_filename or bytes_written == 0 or not tmp_path.exists():
             safe_unlink(tmp_path)
@@ -321,8 +349,8 @@ async def api_upload(request: web.Request) -> web.Response:
                 INSERT INTO drops (
                     code, filepath, filename, size_bytes,
                     dl_pass_hash, del_key_hash, max_downloads,
-                    download_count, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    download_count, is_e2ee, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     code,
@@ -332,6 +360,7 @@ async def api_upload(request: web.Request) -> web.Response:
                     dl_hash,
                     del_hash,
                     max_downloads,
+                    is_e2ee,
                     now,
                     expires_at,
                 ),
@@ -350,6 +379,7 @@ async def api_upload(request: web.Request) -> web.Response:
                 "size_bytes": bytes_written,
                 "size_human": fmt_bytes(bytes_written),
                 "has_password": bool(dl_password),
+                "is_e2ee": bool(is_e2ee),
                 "delete_key": effective_del_key,
                 "max_downloads": max_downloads,
                 "expires_at": int(expires_at),
@@ -393,6 +423,7 @@ async def api_meta(request: web.Request) -> web.Response:
             "size_bytes": row["size_bytes"],
             "size_human": fmt_bytes(row["size_bytes"]),
             "has_password": bool(row["dl_pass_hash"]),
+            "is_e2ee": bool(row["is_e2ee"]),
             "max_downloads": row["max_downloads"],
             "download_count": row["download_count"],
             "expires_at": int(row["expires_at"]),
@@ -407,10 +438,20 @@ async def api_qr(request: web.Request) -> web.Response:
         raise web.HTTPGone(text="Expired")
     scheme = request.headers.get("X-Forwarded-Proto", request.scheme)
     host = request.headers.get("X-Forwarded-Host", request.host)
+    # Note: for E2EE shares with #k=..., the client can pass ?fg=&bg=&ecl=h (and we keep E2EE key client-side or optionally encode full URL client-side; server QR defaults to /f/CODE with high error correction for center logos!)
+    dark = request.query.get("fg", "#0f172a")
+    light = request.query.get("bg", "#ffffff")
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", dark):
+        dark = "#0f172a"
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", light):
+        light = "#ffffff"
+    ecl = request.query.get("ecl", "h").lower()
+    if ecl not in ("l", "m", "q", "h"):
+        ecl = "h"
     share_url = f"{scheme}://{host}/f/{code}"
-    qr = segno.make(share_url, error="m")
+    qr = segno.make(share_url, error=ecl)
     buf = io.BytesIO()
-    qr.save(buf, kind="svg", scale=6, border=2, dark="#0f172a", light="#ffffff")
+    qr.save(buf, kind="svg", scale=8, border=2, dark=dark, light=light)
     return web.Response(
         body=buf.getvalue(),
         content_type="image/svg+xml",
@@ -440,7 +481,6 @@ async def api_download(request: web.Request) -> web.StreamResponse:
     if os.path.commonpath([str(base), str(filepath)]) != str(base) or not filepath.exists():
         raise web.HTTPNotFound(text="File missing.")
 
-    # Count only non-Range or initial Range=0 requests so iOS Safari multi-range downloads count once
     rng = request.headers.get("Range", "")
     if not rng or rng.startswith("bytes=0-"):
         with get_db() as conn:
@@ -483,14 +523,14 @@ async def api_delete(request: web.Request) -> web.Response:
 
 
 # ---------------------------------------------------------------------------
-# Clean Single-Page Dark UI (Zero external CDN dependencies)
+# Clean Single-Page Dark UI (E2EE AES-256-GCM + Custom Logo QR + Upload Gate)
 # ---------------------------------------------------------------------------
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>biem drop — Ephemeral File Share</title>
+<title>biem drop — E2EE Ephemeral File Share</title>
 <style>
   :root { --bg:#0b0f17; --card:#131926; --border:#232d42; --text:#f1f5f9; --muted:#94a3b8; --accent:#3b82f6; --green:#22c55e; --red:#ef4444; }
   * { box-sizing:border-box; }
@@ -499,15 +539,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .hdr { display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }
   .hdr h1 { font-size:22px; margin:0; letter-spacing:-0.3px; }
   .pill { font-size:12px; color:var(--muted); background:#182032; border:1px solid var(--border); padding:4px 10px; border-radius:999px; }
+  .pill-green { color:#86efac; border-color:#166534; background:#0f2e1d; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:20px; margin-bottom:16px; }
   .tabs { display:flex; gap:8px; margin-bottom:16px; }
   .tab { flex:1; padding:10px; border-radius:10px; border:1px solid var(--border); background:#0f1522; color:var(--muted); font-weight:600; cursor:pointer; }
   .tab.active { background:var(--accent); color:#fff; border-color:var(--accent); }
-  .dropzone { border:2px dashed #334155; border-radius:12px; padding:28px 16px; text-align:center; cursor:pointer; transition:0.15s; margin-bottom:14px; }
+  .dropzone { border:2px dashed #334155; border-radius:12px; padding:26px 16px; text-align:center; cursor:pointer; transition:0.15s; margin-bottom:14px; }
   .dropzone:hover, .dropzone.drag { border-color:var(--accent); background:#172136; }
   label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
   input, select { width:100%; padding:10px 12px; border-radius:9px; border:1px solid var(--border); background:#0d1320; color:var(--text); font-size:14px; }
+  input[type="color"] { padding:2px 4px; height:38px; cursor:pointer; }
   .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .chk { display:flex; align-items:center; gap:8px; margin-top:12px; font-size:13px; color:#cbd5e1; cursor:pointer; }
+  .chk input { width:auto; margin:0; }
   .btn { width:100%; margin-top:14px; padding:12px; border:none; border-radius:10px; background:var(--accent); color:#fff; font-weight:700; font-size:15px; cursor:pointer; }
   .btn:disabled { opacity:0.5; cursor:not-allowed; }
   .btn-danger { background:var(--red); }
@@ -515,8 +559,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .prog-wrap { display:none; margin-top:12px; background:#0d1320; border-radius:8px; overflow:hidden; height:10px; border:1px solid var(--border); }
   .prog-bar { height:100%; width:0%; background:var(--green); transition:width 0.1s; }
   .code-box { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:26px; font-weight:800; letter-spacing:2px; text-align:center; background:#0d1320; border:1px solid var(--border); padding:12px; border-radius:10px; margin:10px 0; color:#93c5fd; }
-  .qr { display:flex; justify-content:center; margin:12px 0; }
-  .qr img { border-radius:10px; background:#fff; padding:6px; width:180px; height:180px; }
+  .qr { display:flex; flex-direction:column; align-items:center; margin:12px 0; gap:8px; }
+  .qr canvas { border-radius:12px; background:#fff; width:210px; height:210px; }
   .muted { color:var(--muted); font-size:13px; }
   .err { color:#fca5a5; background:#3b1219; border:1px solid #7f1d1d; padding:10px 12px; border-radius:9px; margin-top:10px; font-size:13px; display:none; }
   .ok { color:#86efac; background:#0f2e1d; border:1px solid #166534; padding:10px 12px; border-radius:9px; margin-top:10px; font-size:13px; display:none; }
@@ -531,7 +575,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <div class="hdr">
     <h1><a href="/" style="color:inherit;">biem drop</a></h1>
-    <span class="pill">Max 1 GB • Auto-deletes</span>
+    <span class="pill pill-green">E2EE • Max 1 GB</span>
   </div>
 
   <div id="homeView">
@@ -545,6 +589,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="dropzone" id="dz" onclick="document.getElementById('fileInput').click()">
           <div id="dzText"><strong>Click or drop a file here</strong><div class="muted" style="margin-top:4px;">Up to 1 GB • Auto-wipes on expiry</div></div>
           <input type="file" id="fileInput" class="hidden" />
+        </div>
+        <div id="upPassWrap" class="hidden">
+          <label>Upload Passcode (required)</label>
+          <input type="password" id="upPass" placeholder="Owner upload passcode" />
         </div>
         <div class="row">
           <div>
@@ -578,6 +626,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <input type="password" id="delPass" placeholder="Auto-generated if blank" autocomplete="new-password" />
           </div>
         </div>
+        <label class="chk">
+          <input type="checkbox" id="e2eeChk" checked />
+          <span><strong>End-to-End Encrypt (AES-256-GCM)</strong> — server never sees key (files ≤ 150 MB)</span>
+        </label>
         <button class="btn" id="upBtn" onclick="doUpload()">Upload &amp; Get Share Link</button>
         <div class="prog-wrap" id="progWrap"><div class="prog-bar" id="progBar"></div></div>
         <div class="muted" id="progText" style="margin-top:6px;"></div>
@@ -595,10 +647,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="font-weight:700; margin-bottom:6px;">Ready to Share</div>
       <div class="muted" id="resMeta"></div>
       <div class="code-box" id="resCode"></div>
-      <div class="qr"><img id="resQr" alt="QR Code" /></div>
+      <div class="qr">
+        <canvas id="qrCanvas" width="320" height="320"></canvas>
+        <div class="row" style="width:100%;">
+          <div><label>QR Color</label><input type="color" id="qrFg" value="#0f172a" onchange="renderCustomQr()" /></div>
+          <div><label>QR Background</label><input type="color" id="qrBg" value="#ffffff" onchange="renderCustomQr()" /></div>
+        </div>
+        <div style="width:100%;">
+          <label>Center Logo Image (optional — auto-padded with High error correction)</label>
+          <input type="file" id="qrLogo" accept="image/*" onchange="onLogoPick(this.files[0])" />
+        </div>
+        <button class="btn btn-ghost" style="margin-top:4px;" onclick="downloadQrPng()">Download Custom QR (PNG)</button>
+      </div>
       <label>Direct Link</label>
       <input type="text" id="resLink" readonly onclick="this.select()" />
       <button class="btn btn-ghost" onclick="copyVal('resLink')">Copy Link</button>
+      <div id="e2eeKeyBox" class="hidden">
+        <label style="margin-top:10px;">E2EE Decryption Key (included in link; needed only if recipient uses 8-char code)</label>
+        <input type="text" id="resE2eeKey" readonly onclick="this.select()" />
+      </div>
       <label style="margin-top:14px;">Early-Delete Key (keep private — deletes file anytime from any device)</label>
       <input type="text" id="resDelKey" readonly onclick="this.select()" />
       <button class="btn btn-danger" id="resDelBtn" onclick="deleteCurrent()">Delete File Immediately</button>
@@ -616,10 +683,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="font-weight:700; font-size:18px;" id="dlFilename">Loading...</div>
       <div class="muted" id="dlMeta" style="margin-top:6px;"></div>
       <div id="dlPassWrap" class="hidden" style="margin-top:12px;">
-        <label>This file is password-protected</label>
+        <label>Download Password</label>
         <input type="password" id="dlPassInput" placeholder="Enter download password" />
       </div>
+      <div id="dlKeyWrap" class="hidden" style="margin-top:12px;">
+        <label>E2EE Decryption Key (not in URL)</label>
+        <input type="text" id="dlKeyInput" placeholder="Paste E2EE key from sender" />
+      </div>
       <button class="btn" id="dlBtn" onclick="triggerDownload()">Download File</button>
+      <div class="muted" id="dlStatus" style="margin-top:8px;"></div>
       <div class="err" id="dlErr"></div>
       <details style="margin-top:18px;">
         <summary class="muted" style="cursor:pointer;">Uploader? Delete this file early</summary>
@@ -635,8 +707,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 const LS_KEY = "biem_drop_shares_v1";
+const MAX_E2EE_BYTES = 150 * 1024 * 1024;
 let selectedFile = null;
 let currentShare = null;
+let qrLogoImg = null;
+
+fetch("/api/health").then(r => r.json()).then(h => {
+  if (h.upload_passcode_required) document.getElementById("upPassWrap").classList.remove("hidden");
+}).catch(() => {});
 
 function switchTab(t) {
   document.getElementById("tabUp").classList.toggle("active", t === "up");
@@ -644,7 +722,6 @@ function switchTab(t) {
   document.getElementById("paneUp").classList.toggle("hidden", t !== "up");
   document.getElementById("paneGet").classList.toggle("hidden", t !== "get");
 }
-
 function goCode() {
   const c = document.getElementById("codeInput").value.trim().toUpperCase();
   if (c) location.href = "/f/" + encodeURIComponent(c);
@@ -653,23 +730,79 @@ function goCode() {
 const dz = document.getElementById("dz");
 const fi = document.getElementById("fileInput");
 fi.addEventListener("change", () => pickFile(fi.files[0]));
-dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag"); });
+dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
 dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
-dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("drag"); pickFile(e.dataTransfer.files[0]); });
+dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("drag"); pickFile(e.dataTransfer.files[0]); });
 
 function pickFile(f) {
   if (!f) return;
   selectedFile = f;
   const mb = (f.size / (1024 * 1024)).toFixed(2);
-  document.getElementById("dzText").innerHTML = `<strong>${esc(f.name)}</strong><div class="muted">${mb} MB selected</div>`;
+  const chk = document.getElementById("e2eeChk");
+  if (f.size > MAX_E2EE_BYTES) { chk.checked = false; chk.disabled = true; }
+  else { chk.disabled = false; }
+  document.getElementById("dzText").innerHTML = `<strong>${esc(f.name)}</strong><div class="muted">${mb} MB selected${f.size > MAX_E2EE_BYTES ? " (streaming TLS mode >150 MB)" : ""}</div>`;
 }
 
-function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function copyVal(id) { const el = document.getElementById(id); el.select(); navigator.clipboard?.writeText(el.value); }
+function toB64Url(buf) {
+  let bin = ""; new Uint8Array(buf).forEach(b => bin += String.fromCharCode(b));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function fromB64Url(str) {
+  str = str.replace(/-/g, "+").replace(/_/g, "/");
+  while (str.length % 4) str += "=";
+  const bin = atob(str); const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function onLogoPick(f) {
+  if (!f) { qrLogoImg = null; renderCustomQr(); return; }
+  const img = new Image();
+  img.onload = () => { qrLogoImg = img; renderCustomQr(); };
+  img.src = URL.createObjectURL(f);
+}
+
+async function renderCustomQr() {
+  if (!currentShare) return;
+  const fg = document.getElementById("qrFg").value;
+  const bg = document.getElementById("qrBg").value;
+  const svgUrl = `/api/qr/${encodeURIComponent(currentShare.code)}?ecl=h&fg=${encodeURIComponent(fg)}&bg=${encodeURIComponent(bg)}`;
+  const canvas = document.getElementById("qrCanvas");
+  const ctx = canvas.getContext("2d");
+  const img = new Image();
+  img.onload = () => {
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    if (qrLogoImg) {
+      const box = Math.round(canvas.width * 0.24);
+      const x = Math.round((canvas.width - box) / 2);
+      const y = Math.round((canvas.height - box) / 2);
+      const pad = 6;
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.roundRect(x - pad, y - pad, box + pad * 2, box + pad * 2, 10);
+      ctx.fill();
+      ctx.drawImage(qrLogoImg, x, y, box, box);
+    }
+  };
+  img.src = svgUrl;
+}
+
+function downloadQrPng() {
+  const canvas = document.getElementById("qrCanvas");
+  const a = document.createElement("a");
+  a.download = `drop-${currentShare?.code || "qr"}.png`;
+  a.href = canvas.toDataURL("image/png");
+  a.click();
+}
 
 function saveLocalDrop(d) {
   const arr = JSON.parse(localStorage.getItem(LS_KEY) || "[]").filter(x => x.expires_at * 1000 > Date.now() && x.code !== d.code);
-  arr.unshift({ code: d.code, filename: d.filename, size_human: d.size_human, delete_key: d.delete_key, share_url: d.share_url, expires_at: d.expires_at });
+  arr.unshift({ code: d.code, filename: d.filename, size_human: d.size_human, delete_key: d.delete_key, share_url: d.full_share_url || d.share_url, expires_at: d.expires_at });
   localStorage.setItem(LS_KEY, JSON.stringify(arr.slice(0, 20)));
   renderMyDrops();
 }
@@ -694,26 +827,50 @@ function renderMyDrops() {
   }).join("");
 }
 
-function doUpload() {
+async function doUpload() {
   const errEl = document.getElementById("upErr");
   errEl.style.display = "none";
   if (!selectedFile) { errEl.textContent = "Please choose a file first."; errEl.style.display = "block"; return; }
-  const fd = new FormData();
-  fd.append("ttl_minutes", document.getElementById("ttl").value);
-  fd.append("max_downloads", document.getElementById("maxDl").value);
-  fd.append("download_password", document.getElementById("dlPass").value);
-  fd.append("delete_password", document.getElementById("delPass").value);
-  fd.append("file", selectedFile);
 
   const btn = document.getElementById("upBtn");
   const pw = document.getElementById("progWrap");
   const pb = document.getElementById("progBar");
   const pt = document.getElementById("progText");
-  btn.disabled = true; pw.style.display = "block"; pb.style.width = "0%"; pt.textContent = "Uploading...";
+  btn.disabled = true; pw.style.display = "block"; pb.style.width = "0%";
 
+  const useE2ee = document.getElementById("e2eeChk").checked && selectedFile.size <= MAX_E2EE_BYTES && window.crypto?.subtle;
+  let uploadBlob = selectedFile;
+  let e2eeKeyB64 = "";
+
+  if (useE2ee) {
+    try {
+      pt.textContent = "Encrypting in browser (AES-256-GCM)...";
+      const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+      const rawKey = await crypto.subtle.exportKey("raw", key);
+      e2eeKeyB64 = toB64Url(rawKey);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const plain = await selectedFile.arrayBuffer();
+      const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
+      uploadBlob = new Blob([iv, new Uint8Array(cipher)], { type: "application/octet-stream" });
+    } catch (e) {
+      btn.disabled = false; errEl.textContent = "Browser encryption failed: " + e.message; errEl.style.display = "block"; return;
+    }
+  }
+
+  const fd = new FormData();
+  fd.append("upload_password", document.getElementById("upPass").value);
+  fd.append("ttl_minutes", document.getElementById("ttl").value);
+  fd.append("max_downloads", document.getElementById("maxDl").value);
+  fd.append("download_password", document.getElementById("dlPass").value);
+  fd.append("delete_password", document.getElementById("delPass").value);
+  fd.append("is_e2ee", useE2ee ? "1" : "0");
+  fd.append("orig_filename", selectedFile.name);
+  fd.append("file", uploadBlob, useE2ee ? (selectedFile.name + ".enc") : selectedFile.name);
+
+  pt.textContent = "Uploading...";
   const xhr = new XMLHttpRequest();
   xhr.open("POST", "/api/upload");
-  xhr.upload.onprogress = (e) => {
+  xhr.upload.onprogress = e => {
     if (e.lengthComputable) {
       const pct = Math.round((e.loaded / e.total) * 100);
       pb.style.width = pct + "%";
@@ -725,16 +882,20 @@ function doUpload() {
     try {
       const data = JSON.parse(xhr.responseText);
       if (xhr.status >= 400) { errEl.textContent = data.error || ("HTTP " + xhr.status); errEl.style.display = "block"; pt.textContent = ""; return; }
+      data.full_share_url = e2eeKeyB64 ? `${data.share_url}#k=${e2eeKeyB64}` : data.share_url;
       currentShare = data;
       saveLocalDrop(data);
       document.getElementById("resultCard").classList.remove("hidden");
-      document.getElementById("resMeta").textContent = `${data.filename} (${data.size_human}) • expires in ${data.ttl_minutes}m${data.has_password ? " • password protected" : ""}`;
+      document.getElementById("resMeta").textContent = `${data.filename} (${data.size_human}) • expires in ${data.ttl_minutes}m${data.is_e2ee ? " • E2EE" : ""}${data.has_password ? " • password protected" : ""}`;
       document.getElementById("resCode").textContent = data.code;
-      document.getElementById("resQr").src = data.qr_url;
-      document.getElementById("resLink").value = data.share_url;
+      document.getElementById("resLink").value = data.full_share_url;
       document.getElementById("resDelKey").value = data.delete_key;
+      const kb = document.getElementById("e2eeKeyBox");
+      if (e2eeKeyB64) { kb.classList.remove("hidden"); document.getElementById("resE2eeKey").value = e2eeKeyB64; }
+      else { kb.classList.add("hidden"); }
       document.getElementById("resOk").style.display = "none";
       pt.textContent = "Upload complete!";
+      renderCustomQr();
     } catch {
       errEl.textContent = "Upload failed (HTTP " + xhr.status + ")"; errEl.style.display = "block";
     }
@@ -747,13 +908,9 @@ async function deleteByCode(code, key) {
   const r = await fetch(`/api/delete/${encodeURIComponent(code)}`, {
     method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ delete_key: key })
   });
-  if (r.ok || r.status === 410) {
-    removeLocalDrop(code);
-    return true;
-  }
+  if (r.ok || r.status === 410) { removeLocalDrop(code); return true; }
   return false;
 }
-
 async function deleteCurrent() {
   if (!currentShare) return;
   if (await deleteByCode(currentShare.code, currentShare.delete_key)) {
@@ -763,10 +920,13 @@ async function deleteCurrent() {
   }
 }
 
-// Download Page Mode (/f/CODE)
+// Download Page Mode (/f/CODE#k=...)
 const match = location.pathname.match(/^\/f\/([A-Za-z0-9-]+)$/);
 if (match) {
   const code = match[1].toUpperCase();
+  const hashKey = (location.hash.match(/k=([A-Za-z0-9_-]+)/) || [])[1] || "";
+  let fileMeta = null;
+
   document.getElementById("homeView").classList.add("hidden");
   document.getElementById("dlView").classList.remove("hidden");
   const saved = JSON.parse(localStorage.getItem(LS_KEY) || "[]").find(x => x.code === code);
@@ -780,16 +940,46 @@ if (match) {
       document.getElementById("dlBtn").disabled = true;
       return;
     }
+    fileMeta = d;
     const mins = Math.max(1, Math.round((d.expires_at * 1000 - Date.now()) / 60000));
     document.getElementById("dlFilename").textContent = d.filename;
-    document.getElementById("dlMeta").textContent = `${d.size_human} • Code ${d.code} • Auto-deletes in ~${mins} min` + (d.max_downloads ? ` • ${d.download_count}/${d.max_downloads} downloads` : "");
+    document.getElementById("dlMeta").textContent = `${d.size_human} • Code ${d.code}${d.is_e2ee ? " • 🔒 E2EE" : ""} • Auto-deletes in ~${mins} min` + (d.max_downloads ? ` • ${d.download_count}/${d.max_downloads} downloads` : "");
     if (d.has_password) document.getElementById("dlPassWrap").classList.remove("hidden");
+    if (d.is_e2ee && !hashKey) document.getElementById("dlKeyWrap").classList.remove("hidden");
   });
 
   window.triggerDownload = async () => {
-    const err = document.getElementById("dlErr"); err.style.display = "none";
+    const err = document.getElementById("dlErr"); const st = document.getElementById("dlStatus");
+    err.style.display = "none"; st.textContent = "";
     const pw = document.getElementById("dlPassInput").value;
     const url = `/api/download/${encodeURIComponent(code)}` + (pw ? `?password=${encodeURIComponent(pw)}` : "");
+
+    if (fileMeta?.is_e2ee) {
+      const kStr = hashKey || document.getElementById("dlKeyInput").value.trim();
+      if (!kStr) { err.textContent = "E2EE decryption key is required."; err.style.display = "block"; return; }
+      try {
+        st.textContent = "Downloading encrypted file...";
+        const r = await fetch(url);
+        if (r.status === 401) { err.textContent = "Incorrect password."; err.style.display = "block"; st.textContent = ""; return; }
+        if (!r.ok) { err.textContent = "Download failed (HTTP " + r.status + ")."; err.style.display = "block"; st.textContent = ""; return; }
+        const buf = new Uint8Array(await r.arrayBuffer());
+        st.textContent = "Decrypting in browser (AES-256-GCM)...";
+        const iv = buf.slice(0, 12);
+        const cipher = buf.slice(12);
+        const key = await crypto.subtle.importKey("raw", fromB64Url(kStr), { name: "AES-GCM" }, false, ["decrypt"]);
+        const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        const blob = new Blob([plain]);
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = fileMeta.filename;
+        a.click();
+        st.textContent = "Decrypted & downloaded!";
+      } catch {
+        err.textContent = "Decryption failed — check your E2EE key."; err.style.display = "block"; st.textContent = "";
+      }
+      return;
+    }
+
     if (!document.getElementById("dlPassWrap").classList.contains("hidden")) {
       const test = await fetch(url, { method: "HEAD" });
       if (test.status === 401) { err.textContent = "Incorrect password."; err.style.display = "block"; return; }

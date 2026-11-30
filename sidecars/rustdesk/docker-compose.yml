@@ -1,0 +1,63 @@
+services:
+  rustdesk-ts:
+    image: tailscale/tailscale:latest
+    container_name: rustdesk-ts
+    hostname: rustdesk
+    restart: unless-stopped
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=false
+      - TS_AUTH_ONCE=true
+      - TS_ENABLE_HEALTH_CHECK=true
+      - TS_LOCAL_ADDR_PORT=127.0.0.1:41234
+    volumes:
+      - ./ts-state:/var/lib/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:41234/healthz"]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    mem_limit: 96m
+    memswap_limit: 192m
+
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    container_name: rustdesk-hbbs
+    command: hbbs -k _
+    restart: unless-stopped
+    network_mode: service:rustdesk-ts
+    environment:
+      - ALWAYS_USE_RELAY=${ALWAYS_USE_RELAY:-N}
+      - ENCRYPTED_ONLY=1
+    volumes:
+      - ./data:/root
+    depends_on:
+      rustdesk-ts:
+        condition: service_healthy
+      hbbr:
+        condition: service_started
+    mem_limit: 64m
+    memswap_limit: 128m
+
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    container_name: rustdesk-hbbr
+    command: hbbr -k _
+    restart: unless-stopped
+    network_mode: service:rustdesk-ts
+    environment:
+      - ENCRYPTED_ONLY=1
+    volumes:
+      - ./data:/root
+    depends_on:
+      rustdesk-ts:
+        condition: service_healthy
+    mem_limit: 64m
+    memswap_limit: 128m
