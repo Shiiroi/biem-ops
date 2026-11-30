@@ -11,7 +11,7 @@ Structured infrastructure monorepo for `biem` (Oracle Always Free `VM.Standard.E
   - `it-tools` (`https://tools.<DOMAIN_SUFFIX>`) — Client-side developer toolkit (`ghcr.io/corentinth/it-tools:latest`, static JS, `~5 MiB` RAM).
   - `excalidraw` (`https://draw.<DOMAIN_SUFFIX>`) — Hand-drawn virtual whiteboard (`excalidraw/excalidraw:latest`, static JS, `~9 MiB` RAM).
   - `ntfy` (`https://ntfy.<DOMAIN_SUFFIX>`) — Hardened multi-device push + email notification server (`binwiederhier/ntfy:latest`, `deny-all` default auth, iOS APNs upstream relay via `ntfy.sh`, optional SMTP email delivery).
-  - `hbbs` / `hbbr` (`rustdesk.<DOMAIN_SUFFIX>:21115-21117`) — Self-hosted encrypted RustDesk ID & relay server (`ENCRYPTED_ONLY=1`, `-k _`).
+  - `hbbs` / `hbbr` (opt-in `--profile rustdesk`, stopped by default) — Self-hosted encrypted RustDesk ID - `hbbs` / `hbbr` (`rustdesk.<DOMAIN_SUFFIX>:21115-21117`) — Self-hosted encrypted RustDesk ID & relay server (`ENCRYPTED_ONLY=1`, `-k _`). relay server bound strictly to `TAILSCALE_IP` (`ENCRYPTED_ONLY=1`, `-k _`).
 - `sidecars/` — **Parallel** ScaleTail-style Docker Compose apps, each paired with its own `tailscale/tailscale` sidecar and Tailscale Serve/Funnel HTTPS proxy (kept ready for comparison or fallback):
   - `sidecars/converter/`
   - `sidecars/drop/`
