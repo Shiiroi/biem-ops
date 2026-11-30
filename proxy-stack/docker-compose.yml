@@ -77,6 +77,34 @@ services:
     memswap_limit: 256m
     logging: *default-logging
 
+  dl:
+    image: dl-dl:latest
+    build: ../sidecars/dl
+    container_name: proxy-dl
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8085:8085"
+    environment:
+      - HTTP_BIND=0.0.0.0
+      - HTTP_PORT=8085
+      - PUBLIC_BASE_URL=https://dl.${DOMAIN_SUFFIX}
+      - DL_PASSWORD=${DL_PASSWORD:-}
+      - MAX_FILE_MB=500
+      - MAX_TOTAL_MB=1536
+      - MIN_FREE_DISK_GB=6
+      - DEFAULT_TTL_MINUTES=30
+      - MAX_TTL_MINUTES=120
+      - MALLOC_ARENA_MAX=2
+      - PYTHONOPTIMIZE=1
+    volumes:
+      - ../sidecars/dl/data:/data
+    networks:
+      - proxy_net
+    cpus: "0.75"
+    mem_limit: 256m
+    memswap_limit: 512m
+    logging: *default-logging
+
   it-tools:
     image: it-tools-custom:latest
     build: ../sidecars/it-tools
