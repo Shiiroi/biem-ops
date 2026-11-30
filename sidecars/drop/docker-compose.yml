@@ -33,6 +33,7 @@ services:
       - MIN_FREE_DISK_GB=6
       - DEFAULT_TTL_MINUTES=60
       - MAX_TTL_MINUTES=1440
+      - UPLOAD_PASSWORD=${UPLOAD_PASSWORD:-}
     volumes:
       - ./data:/data
     mem_limit: 128m
