@@ -1,3 +1,9 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "2"
+
 services:
   caddy:
     image: caddy:2-alpine
@@ -9,14 +15,18 @@ services:
       - "443:443/udp"
     environment:
       - DOMAIN_SUFFIX=${DOMAIN_SUFFIX}
+      - GOMEMLIMIT=40MiB
+      - GOGC=50
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./caddy-data:/data
       - ./caddy-config:/config
     networks:
       - proxy_net
+    cpus: "0.25"
     mem_limit: 64m
     memswap_limit: 128m
+    logging: *default-logging
 
   converter:
     image: converter-converter:latest
@@ -31,12 +41,16 @@ services:
       - MIN_FREE_DISK_GB=6
       - OUTPUT_TTL_MINUTES=30
       - CONVERT_PASSWORD=${CONVERT_PASSWORD:-}
+      - MALLOC_ARENA_MAX=2
+      - PYTHONOPTIMIZE=1
     volumes:
       - ../sidecars/converter/data:/data
     networks:
       - proxy_net
+    cpus: "0.75"
     mem_limit: 256m
     memswap_limit: 768m
+    logging: *default-logging
 
   drop:
     image: drop-drop:latest
@@ -52,12 +66,16 @@ services:
       - DEFAULT_TTL_MINUTES=60
       - MAX_TTL_MINUTES=1440
       - UPLOAD_PASSWORD=${UPLOAD_PASSWORD:-}
+      - MALLOC_ARENA_MAX=2
+      - PYTHONOPTIMIZE=1
     volumes:
       - ../sidecars/drop/data:/data
     networks:
       - proxy_net
+    cpus: "0.50"
     mem_limit: 128m
     memswap_limit: 256m
+    logging: *default-logging
 
   it-tools:
     image: it-tools-custom:latest
@@ -66,19 +84,25 @@ services:
     restart: unless-stopped
     networks:
       - proxy_net
+    cpus: "0.25"
     mem_limit: 48m
     memswap_limit: 96m
+    logging: *default-logging
 
   excalidraw-room:
     image: excalidraw/excalidraw-room:latest
     container_name: proxy-excalidraw-room
+    command: ["node", "dist/index.js"]
     restart: unless-stopped
     environment:
       - CORS_ORIGIN=https://draw.${DOMAIN_SUFFIX}
+      - NODE_OPTIONS=--max-old-space-size=40
     networks:
       - proxy_net
+    cpus: "0.50"
     mem_limit: 64m
     memswap_limit: 128m
+    logging: *default-logging
 
   excalidraw:
     image: excalidraw-custom:latest
@@ -90,8 +114,10 @@ services:
     restart: unless-stopped
     networks:
       - proxy_net
+    cpus: "0.25"
     mem_limit: 48m
     memswap_limit: 96m
+    logging: *default-logging
 
   ntfy:
     image: binwiederhier/ntfy:latest
@@ -122,8 +148,10 @@ services:
       - ../sidecars/ntfy/data:/var/lib/ntfy
     networks:
       - proxy_net
+    cpus: "0.25"
     mem_limit: 64m
     memswap_limit: 128m
+    logging: *default-logging
 
   hbbs:
     image: rustdesk/rustdesk-server:latest
@@ -144,8 +172,10 @@ services:
       - hbbr
     networks:
       - proxy_net
+    cpus: "0.25"
     mem_limit: 64m
     memswap_limit: 128m
+    logging: *default-logging
 
   hbbr:
     image: rustdesk/rustdesk-server:latest
@@ -161,8 +191,10 @@ services:
       - ../sidecars/rustdesk/data:/root
     networks:
       - proxy_net
+    cpus: "0.25"
     mem_limit: 64m
     memswap_limit: 128m
+    logging: *default-logging
 
 networks:
   proxy_net:
