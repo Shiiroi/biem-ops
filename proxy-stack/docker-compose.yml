@@ -58,6 +58,43 @@ services:
     mem_limit: 128m
     memswap_limit: 256m
 
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    container_name: proxy-rustdesk-hbbs
+    command: hbbs -k _
+    restart: unless-stopped
+    ports:
+      - "21115:21115/tcp"
+      - "21116:21116/tcp"
+      - "21116:21116/udp"
+    environment:
+      - ALWAYS_USE_RELAY=${ALWAYS_USE_RELAY:-N}
+      - ENCRYPTED_ONLY=1
+    volumes:
+      - ../sidecars/rustdesk/data:/root
+    depends_on:
+      - hbbr
+    networks:
+      - proxy_net
+    mem_limit: 64m
+    memswap_limit: 128m
+
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    container_name: proxy-rustdesk-hbbr
+    command: hbbr -k _
+    restart: unless-stopped
+    ports:
+      - "21117:21117/tcp"
+    environment:
+      - ENCRYPTED_ONLY=1
+    volumes:
+      - ../sidecars/rustdesk/data:/root
+    networks:
+      - proxy_net
+    mem_limit: 64m
+    memswap_limit: 128m
+
 networks:
   proxy_net:
     driver: bridge
