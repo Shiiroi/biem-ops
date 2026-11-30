@@ -60,7 +60,8 @@ services:
     memswap_limit: 256m
 
   it-tools:
-    image: ghcr.io/corentinth/it-tools:latest
+    image: it-tools-custom:latest
+    build: ../sidecars/it-tools
     container_name: proxy-it-tools
     restart: unless-stopped
     networks:
@@ -68,8 +69,23 @@ services:
     mem_limit: 48m
     memswap_limit: 96m
 
+  excalidraw-room:
+    image: excalidraw/excalidraw-room:latest
+    container_name: proxy-excalidraw-room
+    restart: unless-stopped
+    environment:
+      - CORS_ORIGIN=https://draw.${DOMAIN_SUFFIX}
+    networks:
+      - proxy_net
+    mem_limit: 64m
+    memswap_limit: 128m
+
   excalidraw:
-    image: excalidraw/excalidraw:latest
+    image: excalidraw-custom:latest
+    build:
+      context: ../sidecars/excalidraw
+      args:
+        WS_SERVER_URL: https://draw.${DOMAIN_SUFFIX}
     container_name: proxy-excalidraw
     restart: unless-stopped
     networks:
@@ -80,6 +96,7 @@ services:
   ntfy:
     image: binwiederhier/ntfy:latest
     container_name: proxy-ntfy
+    profiles: ["ntfy"]
     command: ["serve"]
     restart: unless-stopped
     environment:

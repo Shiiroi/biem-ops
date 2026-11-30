@@ -591,7 +591,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input type="file" id="fileInput" class="hidden" />
         </div>
         <div id="upPassWrap" class="hidden">
-          <label>Upload Passcode (required)</label>
+          <label>Upload Passcode (required — remembered on this device)</label>
           <input type="password" id="upPass" placeholder="Owner upload passcode" />
         </div>
         <div class="row">
@@ -618,8 +618,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="row">
           <div>
-            <label>Download Password (optional)</label>
-            <input type="password" id="dlPass" placeholder="Recipient needs this" autocomplete="new-password" />
+            <label>Download Password (optional — also acts as E2EE key)</label>
+            <input type="password" id="dlPass" placeholder="One password unlocks & decrypts" autocomplete="new-password" />
           </div>
           <div>
             <label>Early-Delete Password (optional)</label>
@@ -628,7 +628,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <label class="chk">
           <input type="checkbox" id="e2eeChk" checked />
-          <span><strong>End-to-End Encrypt (AES-256-GCM)</strong> — server never sees key (files ≤ 150 MB)</span>
+          <span><strong>Auto End-to-End Encrypt</strong> — uses your Download Password (or link) with zero extra keys (≤ 150 MB)</span>
         </label>
         <button class="btn" id="upBtn" onclick="doUpload()">Upload &amp; Get Share Link</button>
         <div class="prog-wrap" id="progWrap"><div class="prog-bar" id="progBar"></div></div>
@@ -648,24 +648,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="muted" id="resMeta"></div>
       <div class="code-box" id="resCode"></div>
       <div class="qr">
-        <canvas id="qrCanvas" width="320" height="320"></canvas>
-        <div class="row" style="width:100%;">
-          <div><label>QR Color</label><input type="color" id="qrFg" value="#0f172a" onchange="renderCustomQr()" /></div>
-          <div><label>QR Background</label><input type="color" id="qrBg" value="#ffffff" onchange="renderCustomQr()" /></div>
-        </div>
-        <div style="width:100%;">
-          <label>Center Logo Image (optional — auto-padded with High error correction)</label>
-          <input type="file" id="qrLogo" accept="image/*" onchange="onLogoPick(this.files[0])" />
-        </div>
-        <button class="btn btn-ghost" style="margin-top:4px;" onclick="downloadQrPng()">Download Custom QR (PNG)</button>
+        <img id="resQr" width="220" height="220" alt="Share QR Code" style="background:#fff; padding:8px; border-radius:10px;" />
       </div>
       <label>Direct Link</label>
       <input type="text" id="resLink" readonly onclick="this.select()" />
       <button class="btn btn-ghost" onclick="copyVal('resLink')">Copy Link</button>
-      <div id="e2eeKeyBox" class="hidden">
-        <label style="margin-top:10px;">E2EE Decryption Key (included in link; needed only if recipient uses 8-char code)</label>
-        <input type="text" id="resE2eeKey" readonly onclick="this.select()" />
-      </div>
       <label style="margin-top:14px;">Early-Delete Key (keep private — deletes file anytime from any device)</label>
       <input type="text" id="resDelKey" readonly onclick="this.select()" />
       <button class="btn btn-danger" id="resDelBtn" onclick="deleteCurrent()">Delete File Immediately</button>
@@ -683,12 +670,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="font-weight:700; font-size:18px;" id="dlFilename">Loading...</div>
       <div class="muted" id="dlMeta" style="margin-top:6px;"></div>
       <div id="dlPassWrap" class="hidden" style="margin-top:12px;">
-        <label>Download Password</label>
-        <input type="password" id="dlPassInput" placeholder="Enter download password" />
-      </div>
-      <div id="dlKeyWrap" class="hidden" style="margin-top:12px;">
-        <label>E2EE Decryption Key (not in URL)</label>
-        <input type="text" id="dlKeyInput" placeholder="Paste E2EE key from sender" />
+        <label>Password</label>
+        <input type="password" id="dlPassInput" placeholder="Enter password to unlock & decrypt" />
       </div>
       <button class="btn" id="dlBtn" onclick="triggerDownload()">Download File</button>
       <div class="muted" id="dlStatus" style="margin-top:8px;"></div>
@@ -707,13 +690,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <script>
 const LS_KEY = "biem_drop_shares_v1";
+const LS_UPPASS = "biem_drop_uppass_v1";
 const MAX_E2EE_BYTES = 150 * 1024 * 1024;
+const MAGIC_LINK = new TextEncoder().encode("BD01");
+const MAGIC_PASS = new TextEncoder().encode("BD02");
 let selectedFile = null;
 let currentShare = null;
-let qrLogoImg = null;
 
 fetch("/api/health").then(r => r.json()).then(h => {
-  if (h.upload_passcode_required) document.getElementById("upPassWrap").classList.remove("hidden");
+  if (h.upload_passcode_required) {
+    document.getElementById("upPassWrap").classList.remove("hidden");
+    const savedPw = localStorage.getItem(LS_UPPASS);
+    if (savedPw) document.getElementById("upPass").value = savedPw;
+  }
 }).catch(() => {});
 
 function switchTab(t) {
@@ -758,46 +747,15 @@ function fromB64Url(str) {
   return out;
 }
 
-function onLogoPick(f) {
-  if (!f) { qrLogoImg = null; renderCustomQr(); return; }
-  const img = new Image();
-  img.onload = () => { qrLogoImg = img; renderCustomQr(); };
-  img.src = URL.createObjectURL(f);
-}
-
-async function renderCustomQr() {
-  if (!currentShare) return;
-  const fg = document.getElementById("qrFg").value;
-  const bg = document.getElementById("qrBg").value;
-  const svgUrl = `/api/qr/${encodeURIComponent(currentShare.code)}?ecl=h&fg=${encodeURIComponent(fg)}&bg=${encodeURIComponent(bg)}`;
-  const canvas = document.getElementById("qrCanvas");
-  const ctx = canvas.getContext("2d");
-  const img = new Image();
-  img.onload = () => {
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    if (qrLogoImg) {
-      const box = Math.round(canvas.width * 0.24);
-      const x = Math.round((canvas.width - box) / 2);
-      const y = Math.round((canvas.height - box) / 2);
-      const pad = 6;
-      ctx.fillStyle = bg;
-      ctx.beginPath();
-      ctx.roundRect(x - pad, y - pad, box + pad * 2, box + pad * 2, 10);
-      ctx.fill();
-      ctx.drawImage(qrLogoImg, x, y, box, box);
-    }
-  };
-  img.src = svgUrl;
-}
-
-function downloadQrPng() {
-  const canvas = document.getElementById("qrCanvas");
-  const a = document.createElement("a");
-  a.download = `drop-${currentShare?.code || "qr"}.png`;
-  a.href = canvas.toDataURL("image/png");
-  a.click();
+async function derivePassKey(password, salt) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 100000, hash: "SHA-256" },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
 }
 
 function saveLocalDrop(d) {
@@ -838,6 +796,7 @@ async function doUpload() {
   const pt = document.getElementById("progText");
   btn.disabled = true; pw.style.display = "block"; pb.style.width = "0%";
 
+  const dlPass = document.getElementById("dlPass").value;
   const useE2ee = document.getElementById("e2eeChk").checked && selectedFile.size <= MAX_E2EE_BYTES && window.crypto?.subtle;
   let uploadBlob = selectedFile;
   let e2eeKeyB64 = "";
@@ -845,23 +804,31 @@ async function doUpload() {
   if (useE2ee) {
     try {
       pt.textContent = "Encrypting in browser (AES-256-GCM)...";
-      const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-      const rawKey = await crypto.subtle.exportKey("raw", key);
-      e2eeKeyB64 = toB64Url(rawKey);
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const plain = await selectedFile.arrayBuffer();
-      const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
-      uploadBlob = new Blob([iv, new Uint8Array(cipher)], { type: "application/octet-stream" });
+      if (dlPass) {
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const key = await derivePassKey(dlPass, salt);
+        const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
+        uploadBlob = new Blob([MAGIC_PASS, salt, iv, new Uint8Array(cipher)], { type: "application/octet-stream" });
+      } else {
+        const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+        const rawKey = await crypto.subtle.exportKey("raw", key);
+        e2eeKeyB64 = toB64Url(rawKey);
+        const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
+        uploadBlob = new Blob([MAGIC_LINK, iv, new Uint8Array(cipher)], { type: "application/octet-stream" });
+      }
     } catch (e) {
       btn.disabled = false; errEl.textContent = "Browser encryption failed: " + e.message; errEl.style.display = "block"; return;
     }
   }
 
+  const upPassVal = document.getElementById("upPass").value;
   const fd = new FormData();
-  fd.append("upload_password", document.getElementById("upPass").value);
+  fd.append("upload_password", upPassVal);
   fd.append("ttl_minutes", document.getElementById("ttl").value);
   fd.append("max_downloads", document.getElementById("maxDl").value);
-  fd.append("download_password", document.getElementById("dlPass").value);
+  fd.append("download_password", dlPass);
   fd.append("delete_password", document.getElementById("delPass").value);
   fd.append("is_e2ee", useE2ee ? "1" : "0");
   fd.append("orig_filename", selectedFile.name);
@@ -882,20 +849,18 @@ async function doUpload() {
     try {
       const data = JSON.parse(xhr.responseText);
       if (xhr.status >= 400) { errEl.textContent = data.error || ("HTTP " + xhr.status); errEl.style.display = "block"; pt.textContent = ""; return; }
+      if (upPassVal) localStorage.setItem(LS_UPPASS, upPassVal);
       data.full_share_url = e2eeKeyB64 ? `${data.share_url}#k=${e2eeKeyB64}` : data.share_url;
       currentShare = data;
       saveLocalDrop(data);
       document.getElementById("resultCard").classList.remove("hidden");
-      document.getElementById("resMeta").textContent = `${data.filename} (${data.size_human}) • expires in ${data.ttl_minutes}m${data.is_e2ee ? " • E2EE" : ""}${data.has_password ? " • password protected" : ""}`;
+      document.getElementById("resMeta").textContent = `${data.filename} (${data.size_human}) • expires in ${data.ttl_minutes}m${data.is_e2ee ? " • 🔒 E2EE" : ""}${data.has_password ? " • password protected" : ""}`;
       document.getElementById("resCode").textContent = data.code;
       document.getElementById("resLink").value = data.full_share_url;
       document.getElementById("resDelKey").value = data.delete_key;
-      const kb = document.getElementById("e2eeKeyBox");
-      if (e2eeKeyB64) { kb.classList.remove("hidden"); document.getElementById("resE2eeKey").value = e2eeKeyB64; }
-      else { kb.classList.add("hidden"); }
+      document.getElementById("resQr").src = `/api/qr/${encodeURIComponent(data.code)}` + (e2eeKeyB64 ? `?hash=${encodeURIComponent("k=" + e2eeKeyB64)}` : "");
       document.getElementById("resOk").style.display = "none";
       pt.textContent = "Upload complete!";
-      renderCustomQr();
     } catch {
       errEl.textContent = "Upload failed (HTTP " + xhr.status + ")"; errEl.style.display = "block";
     }
@@ -920,7 +885,7 @@ async function deleteCurrent() {
   }
 }
 
-// Download Page Mode (/f/CODE#k=...)
+// Download Page Mode (/f/CODE or /f/CODE#k=...)
 const match = location.pathname.match(/^\/f\/([A-Za-z0-9-]+)$/);
 if (match) {
   const code = match[1].toUpperCase();
@@ -945,7 +910,6 @@ if (match) {
     document.getElementById("dlFilename").textContent = d.filename;
     document.getElementById("dlMeta").textContent = `${d.size_human} • Code ${d.code}${d.is_e2ee ? " • 🔒 E2EE" : ""} • Auto-deletes in ~${mins} min` + (d.max_downloads ? ` • ${d.download_count}/${d.max_downloads} downloads` : "");
     if (d.has_password) document.getElementById("dlPassWrap").classList.remove("hidden");
-    if (d.is_e2ee && !hashKey) document.getElementById("dlKeyWrap").classList.remove("hidden");
   });
 
   window.triggerDownload = async () => {
@@ -955,8 +919,6 @@ if (match) {
     const url = `/api/download/${encodeURIComponent(code)}` + (pw ? `?password=${encodeURIComponent(pw)}` : "");
 
     if (fileMeta?.is_e2ee) {
-      const kStr = hashKey || document.getElementById("dlKeyInput").value.trim();
-      if (!kStr) { err.textContent = "E2EE decryption key is required."; err.style.display = "block"; return; }
       try {
         st.textContent = "Downloading encrypted file...";
         const r = await fetch(url);
@@ -964,10 +926,27 @@ if (match) {
         if (!r.ok) { err.textContent = "Download failed (HTTP " + r.status + ")."; err.style.display = "block"; st.textContent = ""; return; }
         const buf = new Uint8Array(await r.arrayBuffer());
         st.textContent = "Decrypting in browser (AES-256-GCM)...";
-        const iv = buf.slice(0, 12);
-        const cipher = buf.slice(12);
-        const key = await crypto.subtle.importKey("raw", fromB64Url(kStr), { name: "AES-GCM" }, false, ["decrypt"]);
-        const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        const magic = new TextDecoder().decode(buf.slice(0, 4));
+        let plain;
+        if (magic === "BD02") {
+          if (!pw) { err.textContent = "Password is required to decrypt."; err.style.display = "block"; st.textContent = ""; return; }
+          const salt = buf.slice(4, 20);
+          const iv = buf.slice(20, 32);
+          const cipher = buf.slice(32);
+          const key = await derivePassKey(pw, salt);
+          plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        } else if (magic === "BD01") {
+          if (!hashKey) { err.textContent = "Missing link key — open the full share link from the sender."; err.style.display = "block"; st.textContent = ""; return; }
+          const iv = buf.slice(4, 16);
+          const cipher = buf.slice(16);
+          const key = await crypto.subtle.importKey("raw", fromB64Url(hashKey), { name: "AES-GCM" }, false, ["decrypt"]);
+          plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        } else {
+          const iv = buf.slice(0, 12);
+          const cipher = buf.slice(12);
+          const key = await crypto.subtle.importKey("raw", fromB64Url(hashKey), { name: "AES-GCM" }, false, ["decrypt"]);
+          plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+        }
         const blob = new Blob([plain]);
         const a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
@@ -975,7 +954,7 @@ if (match) {
         a.click();
         st.textContent = "Decrypted & downloaded!";
       } catch {
-        err.textContent = "Decryption failed — check your E2EE key."; err.style.display = "block"; st.textContent = "";
+        err.textContent = "Decryption failed — check your password or link."; err.style.display = "block"; st.textContent = "";
       }
       return;
     }
