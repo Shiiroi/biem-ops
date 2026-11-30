@@ -23,12 +23,15 @@ services:
   excalidraw-room:
     image: excalidraw/excalidraw-room:latest
     container_name: excalidraw-room
+    command: ["node", "dist/index.js"]
     restart: unless-stopped
     network_mode: service:excalidraw-ts
     depends_on:
       - excalidraw-ts
     environment:
       - PORT=8082
+      - NODE_OPTIONS=--max-old-space-size=40
+    cpus: "0.50"
     mem_limit: 64m
     memswap_limit: 128m
 
@@ -42,5 +45,6 @@ services:
     network_mode: service:excalidraw-ts
     depends_on:
       - excalidraw-ts
+    cpus: "0.25"
     mem_limit: 48m
     memswap_limit: 96m
