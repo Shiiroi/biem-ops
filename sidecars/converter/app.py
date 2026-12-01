@@ -379,6 +379,7 @@ async def api_health(_request: web.Request) -> web.Response:
         {
             "ok": True,
             "service": "biem-converter",
+            "password_required": bool(CONVERT_PASSWORD),
             "max_file_mb": MAX_FILE_MB,
             "output_ttl_minutes": OUTPUT_TTL_MINUTES,
             "active_outputs": cnt,
@@ -564,8 +565,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="hidden" id="pwWrap">
-      <label>Passcode</label>
-      <input type="password" id="pw" placeholder="Passcode if enabled" />
+      <label>Passcode (required — remembered on this device)</label>
+      <input type="password" id="pw" placeholder="Enter converter passcode" />
     </div>
 
     <button class="btn" id="goBtn" onclick="doConvert()" disabled>Convert File</button>
@@ -594,7 +595,16 @@ const EXTS = {
   video: new Set(["mp4","mov","webm","mkv","avi","m4v"]),
   pdf:   new Set(["pdf"])
 };
+const LS_PASS = "biem_converter_pass_v1";
 let file = null, target = "", kind = "";
+
+fetch("/api/health").then(r => r.json()).then(h => {
+  if (h.password_required) {
+    document.getElementById("pwWrap").classList.remove("hidden");
+    const saved = localStorage.getItem(LS_PASS);
+    if (saved) document.getElementById("pw").value = saved;
+  }
+}).catch(() => {});
 
 const dz = document.getElementById("dz"), fi = document.getElementById("fi");
 fi.addEventListener("change", () => pick(fi.files[0]));
@@ -663,6 +673,8 @@ window.doConvert = () => {
     try {
       const d = JSON.parse(xhr.responseText);
       if (xhr.status >= 400) { err.textContent = d.error || ("HTTP " + xhr.status); err.style.display = "block"; st.textContent = ""; return; }
+      const pwVal = document.getElementById("pw").value.trim();
+      if (pwVal) localStorage.setItem(LS_PASS, pwVal);
       st.textContent = "Done!";
       document.getElementById("outName").textContent = d.filename;
       document.getElementById("outMeta").textContent = `${d.size_human} • Auto-deletes in ${d.ttl_minutes}m`;
